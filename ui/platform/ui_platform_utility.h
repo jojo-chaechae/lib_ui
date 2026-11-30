@@ -10,6 +10,7 @@
 
 #include <QtCore/QRect>
 #include <QtCore/QString>
+#include <QtGui/QRegion>
 
 #include <cstdint>
 #include <optional>
@@ -31,6 +32,12 @@ namespace Ui::Platform {
 [[nodiscard]] bool IsMaximizedNatively(not_null<QWidget*> window);
 
 [[nodiscard]] bool TranslucentWindowsSupported();
+
+[[nodiscard]] bool WindowBlurBehindSupported();
+void SetWindowBlurBehind(
+	not_null<QWidget*> widget,
+	bool enabled,
+	const QRegion &region = QRegion());
 
 void InitOnTopPanel(not_null<QWidget*> panel);
 void DeInitOnTopPanel(not_null<QWidget*> panel);

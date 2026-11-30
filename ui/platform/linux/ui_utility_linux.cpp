@@ -6,12 +6,14 @@
 //
 #include "ui/platform/linux/ui_utility_linux.h"
 
+#include "base/algorithm.h"
 #include "base/platform/base_platform_info.h"
 #include "base/platform/linux/base_linux_library.h"
 #include "base/platform/linux/base_linux_xcb_utilities.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <QtCore/QPoint>
@@ -148,6 +150,64 @@ void SetXCBFrameExtents(not_null<QWidget*> widget, const QMargins &extents) {
 				32,
 				extentsVector.size(),
 				extentsVector.data())));
+}
+
+const auto kXCBBlurBehindAtomName = u"_KDE_NET_WM_BLUR_BEHIND_REGION"_q;
+
+void SetXCBBlurBehind(
+		not_null<QWidget*> widget,
+		bool enabled,
+		const QRegion &region) {
+	static const auto xcb_delete_property_checked = LoadSymbol<
+		xcb_void_cookie_t(xcb_connection_t*, xcb_window_t, xcb_atom_t)>(
+		"xcb_delete_property_checked");
+
+	const base::Platform::XCB::Connection connection;
+	if (!connection || xcb_connection_has_error(connection)) {
+		return;
+	}
+	const auto atom = base::Platform::XCB::GetAtom(
+		connection,
+		kXCBBlurBehindAtomName);
+	if (!atom) {
+		return;
+	}
+	const auto window = widget->window();
+	if (!enabled) {
+		free(
+			xcb_request_check(
+				connection,
+				xcb_delete_property_checked(
+					connection,
+					window->winId(),
+					atom)));
+		return;
+	}
+	const auto ratio = window->devicePixelRatio();
+	auto values = std::vector<uint>();
+	values.reserve(region.rectCount() * 4);
+	for (const auto &rect : region) {
+		const auto left = int(std::floor(rect.x() * ratio));
+		const auto top = int(std::floor(rect.y() * ratio));
+		values.push_back(uint(left));
+		values.push_back(uint(top));
+		values.push_back(
+			uint(int(std::ceil((rect.x() + rect.width()) * ratio)) - left));
+		values.push_back(
+			uint(int(std::ceil((rect.y() + rect.height()) * ratio)) - top));
+	}
+	free(
+		xcb_request_check(
+			connection,
+			xcb_change_property_checked(
+				connection,
+				XCB_PROP_MODE_REPLACE,
+				window->winId(),
+				atom,
+				XCB_ATOM_CARDINAL,
+				32,
+				values.size(),
+				values.data())));
 }
 
 void ShowXCBWindowMenu(not_null<QWidget*> widget, const QPoint &point) {
@@ -530,6 +590,425 @@ void WaylandImportedParent::ImportedDestroyed(
 	const auto self = static_cast<WaylandImportedParent*>(data);
 	self->_imported = nullptr;
 }
+
+// https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/staging/ext-background-effect/ext-background-effect-v1.xml
+const auto kWaylandBlurObjectName = u"_td_wayland_blur_behind"_q;
+constexpr auto kWaylandEffectCapabilityBlur = uint32_t(1);
+const struct wl_interface *kWaylandUntypedArgs[2] = {};
+
+const auto kWaylandEffectManagerRequests = std::array{
+	wl_message{ "destroy", "", kWaylandUntypedArgs },
+	wl_message{ "get_background_effect", "no", kWaylandUntypedArgs },
+};
+const auto kWaylandEffectManagerEvents = std::array{
+	wl_message{ "capabilities", "u", kWaylandUntypedArgs },
+};
+const auto kWaylandEffectSurfaceRequests = std::array{
+	wl_message{ "destroy", "", kWaylandUntypedArgs },
+	wl_message{ "set_blur_region", "?o", kWaylandUntypedArgs },
+};
+const auto kWaylandEffectManagerInterface = wl_interface{
+	"ext_background_effect_manager_v1",
+	1,
+	int(kWaylandEffectManagerRequests.size()),
+	kWaylandEffectManagerRequests.data(),
+	int(kWaylandEffectManagerEvents.size()),
+	kWaylandEffectManagerEvents.data(),
+};
+const auto kWaylandEffectSurfaceInterface = wl_interface{
+	"ext_background_effect_surface_v1",
+	1,
+	int(kWaylandEffectSurfaceRequests.size()),
+	kWaylandEffectSurfaceRequests.data(),
+	0,
+	nullptr,
+};
+
+// https://invent.kde.org/libraries/plasma-wayland-protocols/-/blob/master/src/protocols/blur.xml
+const auto kWaylandKdeBlurManagerRequests = std::array{
+	wl_message{ "create", "no", kWaylandUntypedArgs },
+	wl_message{ "unset", "o", kWaylandUntypedArgs },
+};
+const auto kWaylandKdeBlurRequests = std::array{
+	wl_message{ "commit", "", kWaylandUntypedArgs },
+	wl_message{ "set_region", "?o", kWaylandUntypedArgs },
+	wl_message{ "release", "", kWaylandUntypedArgs },
+};
+const auto kWaylandKdeBlurManagerInterface = wl_interface{
+	"org_kde_kwin_blur_manager",
+	1,
+	int(kWaylandKdeBlurManagerRequests.size()),
+	kWaylandKdeBlurManagerRequests.data(),
+	0,
+	nullptr,
+};
+const auto kWaylandKdeBlurInterface = wl_interface{
+	"org_kde_kwin_blur",
+	1,
+	int(kWaylandKdeBlurRequests.size()),
+	kWaylandKdeBlurRequests.data(),
+	0,
+	nullptr,
+};
+
+enum class WaylandBlurKind {
+	None,
+	Effect,
+	Kde,
+};
+
+struct WaylandBlurManager {
+	struct wl_display *display = nullptr;
+	struct wl_proxy *manager = nullptr;
+	WaylandBlurKind kind = WaylandBlurKind::None;
+	uint32_t capabilities = 0;
+	bool resolved = false;
+
+	[[nodiscard]] bool supported() const {
+		return (kind == WaylandBlurKind::Kde)
+			|| ((kind == WaylandBlurKind::Effect)
+				&& (capabilities & kWaylandEffectCapabilityBlur));
+	}
+};
+
+struct WaylandBlurGlobals {
+	WaylandRegistryResult effect;
+	WaylandRegistryResult kde;
+};
+
+void WaylandBlurRegistryGlobal(
+		void *data,
+		struct wl_registry *,
+		uint32_t name,
+		const char *interface,
+		uint32_t version) {
+	if (!interface) {
+		return;
+	}
+	const auto globals = static_cast<WaylandBlurGlobals*>(data);
+	const auto take = [&](
+			WaylandRegistryResult &result,
+			const wl_interface &type) {
+		if (!std::strcmp(interface, type.name)) {
+			result.name = name;
+			result.version = std::min(version, uint32_t(type.version));
+		}
+	};
+	take(globals->effect, kWaylandEffectManagerInterface);
+	take(globals->kde, kWaylandKdeBlurManagerInterface);
+}
+
+auto kWaylandBlurRegistryListener = wl_registry_listener{
+	&WaylandBlurRegistryGlobal,
+	&WaylandRegistryGlobalRemove,
+};
+
+struct WaylandEffectManagerListener {
+	void (*capabilities)(void *data, struct wl_proxy *, uint32_t flags);
+};
+
+void WaylandEffectCapabilities(
+		void *data,
+		struct wl_proxy *,
+		uint32_t flags) {
+	static_cast<WaylandBlurManager*>(data)->capabilities = flags;
+}
+
+auto kWaylandEffectManagerListener = WaylandEffectManagerListener{
+	&WaylandEffectCapabilities,
+};
+
+[[nodiscard]] const WaylandBlurManager *ResolveWaylandBlurManager() {
+	static auto state = WaylandBlurManager();
+	const auto wayland = Wayland();
+	using namespace QNativeInterface;
+	const auto native = qApp->nativeInterface<QWaylandApplication>();
+	const auto display = native ? native->display() : nullptr;
+	if (!wayland || !display) {
+		return nullptr;
+	}
+	if (state.display != display) {
+		state = { .display = display };
+	}
+	if (state.resolved) {
+		return &state;
+	}
+	state.resolved = true;
+
+	const auto displayProxy = reinterpret_cast<wl_proxy*>(display);
+	const auto registry = wayland->proxyMarshalFlags(
+		displayProxy,
+		1, // wl_display.get_registry
+		wayland->registryInterface,
+		wayland->proxyGetVersion(displayProxy),
+		0,
+		nullptr);
+	if (!registry) {
+		return &state;
+	}
+	auto globals = WaylandBlurGlobals();
+	wayland->proxyAddListener(
+		registry,
+		reinterpret_cast<void(**)(void)>(&kWaylandBlurRegistryListener),
+		&globals);
+	wayland->displayRoundtrip(display);
+	const auto bind = [&](
+			const WaylandRegistryResult &result,
+			const wl_interface &type) {
+		return wayland->proxyMarshalFlags(
+			registry,
+			0, // wl_registry.bind
+			&type,
+			result.version,
+			0,
+			result.name,
+			type.name,
+			result.version,
+			nullptr);
+	};
+	if (globals.effect.name && globals.effect.version) {
+		state.manager = bind(globals.effect, kWaylandEffectManagerInterface);
+		if (state.manager) {
+			state.kind = WaylandBlurKind::Effect;
+			wayland->proxyAddListener(
+				state.manager,
+				reinterpret_cast<void(**)(void)>(
+					&kWaylandEffectManagerListener),
+				&state);
+			wayland->displayRoundtrip(display);
+		}
+	} else if (globals.kde.name && globals.kde.version) {
+		state.manager = bind(globals.kde, kWaylandKdeBlurManagerInterface);
+		if (state.manager) {
+			state.kind = WaylandBlurKind::Kde;
+		}
+	}
+	wayland->proxyDestroy(registry);
+	return &state;
+}
+
+[[nodiscard]] const struct wl_interface *WaylandRegionInterface() {
+	static const auto result = [] {
+		const struct wl_interface *result = nullptr;
+		if (const auto lib = base::Platform::LoadLibrary(
+				"libwayland-client.so.0",
+				RTLD_NODELETE)) {
+			base::Platform::LoadSymbol(lib, "wl_region_interface", result);
+		}
+		return result;
+	}();
+	return result;
+}
+
+[[nodiscard]] struct wl_surface *WaylandSurface(not_null<QWindow*> window) {
+#ifndef DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	using namespace QNativeInterface::Private;
+	const auto native = window->handle()
+		? window->nativeInterface<QWaylandWindow>()
+		: nullptr;
+	return native ? native->surface() : nullptr;
+#else // !DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	return nullptr;
+#endif // DESKTOP_APP_DISABLE_PRIVATE_QT_API
+}
+
+class WaylandBlurBehind final : public QObject {
+public:
+	explicit WaylandBlurBehind(not_null<QWindow*> window);
+	~WaylandBlurBehind() override;
+
+	bool apply(const QRegion &region);
+
+private:
+	[[nodiscard]] struct wl_proxy *createRegion(QRegion region) const;
+	void destroyEffect();
+
+	const not_null<QWindow*> _window;
+	struct wl_surface *_surface = nullptr;
+	struct wl_proxy *_effect = nullptr;
+	WaylandBlurKind _kind = WaylandBlurKind::None;
+
+};
+
+WaylandBlurBehind::WaylandBlurBehind(not_null<QWindow*> window)
+: QObject(window.get())
+, _window(window) {
+	setObjectName(kWaylandBlurObjectName);
+}
+
+WaylandBlurBehind::~WaylandBlurBehind() {
+	destroyEffect();
+}
+
+void WaylandBlurBehind::destroyEffect() {
+	const auto effect = base::take(_effect);
+	const auto wayland = Wayland();
+	if (!effect || !wayland) {
+		return;
+	}
+	if (_kind == WaylandBlurKind::Effect) {
+		DestroyWaylandProxy(*wayland, effect);
+		return;
+	}
+	const auto manager = ResolveWaylandBlurManager();
+	const auto surface = WaylandSurface(_window);
+	if (manager && manager->manager && surface && surface == _surface) {
+		wayland->proxyMarshalFlags(
+			manager->manager,
+			1, // org_kde_kwin_blur_manager.unset
+			nullptr,
+			wayland->proxyGetVersion(manager->manager),
+			0,
+			surface);
+	}
+	wayland->proxyMarshalFlags(
+		effect,
+		2, // org_kde_kwin_blur.release
+		nullptr,
+		wayland->proxyGetVersion(effect),
+		kWaylandMarshalFlagDestroy);
+}
+
+struct wl_proxy *WaylandBlurBehind::createRegion(QRegion region) const {
+	const auto wayland = Wayland();
+	using namespace QNativeInterface;
+	const auto native = qApp->nativeInterface<QWaylandApplication>();
+	const auto compositor = native
+		? reinterpret_cast<wl_proxy*>(native->compositor())
+		: nullptr;
+	const auto regionInterface = WaylandRegionInterface();
+	if (!compositor || !regionInterface) {
+		return nullptr;
+	}
+	const auto result = wayland->proxyMarshalFlags(
+		compositor,
+		1, // wl_compositor.create_region
+		regionInterface,
+		wayland->proxyGetVersion(compositor),
+		0,
+		nullptr);
+	if (!result) {
+		return nullptr;
+	}
+	if (region.isEmpty()) {
+		region = QRegion(QRect(QPoint(), _window->size()));
+	}
+#ifndef DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	const auto factor = _window->devicePixelRatio()
+		/ _window->handle()->devicePixelRatio();
+#else // !DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	const auto factor = 1.;
+#endif // DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	for (const auto &rect : region) {
+		const auto left = int(std::floor(rect.x() * factor));
+		const auto top = int(std::floor(rect.y() * factor));
+		const auto right = int(std::ceil(
+			(rect.x() + rect.width()) * factor));
+		const auto bottom = int(std::ceil(
+			(rect.y() + rect.height()) * factor));
+		wayland->proxyMarshalFlags(
+			result,
+			1, // wl_region.add
+			nullptr,
+			wayland->proxyGetVersion(result),
+			0,
+			left,
+			top,
+			right - left,
+			bottom - top);
+	}
+	return result;
+}
+
+bool WaylandBlurBehind::apply(const QRegion &region) {
+	const auto wayland = Wayland();
+	const auto manager = ResolveWaylandBlurManager();
+	if (!wayland
+		|| !manager
+		|| !manager->supported()
+		|| !_window->handle()) {
+		return false;
+	}
+	const auto surface = WaylandSurface(_window);
+	if (!surface) {
+		return true;
+	}
+	if (_surface != surface || _kind != manager->kind) {
+		// Qt recreates the surface on hide and show, the old blur is stale.
+		destroyEffect();
+		_surface = surface;
+		_kind = manager->kind;
+	}
+	if (!_effect) {
+		_effect = wayland->proxyMarshalFlags(
+			manager->manager,
+			(_kind == WaylandBlurKind::Effect)
+				? 1 // ext_background_effect_manager_v1.get_background_effect
+				: 0, // org_kde_kwin_blur_manager.create
+			(_kind == WaylandBlurKind::Effect)
+				? &kWaylandEffectSurfaceInterface
+				: &kWaylandKdeBlurInterface,
+			wayland->proxyGetVersion(manager->manager),
+			0,
+			nullptr,
+			surface);
+		if (!_effect) {
+			return false;
+		}
+	}
+	const auto waylandRegion = createRegion(region);
+	wayland->proxyMarshalFlags(
+		_effect,
+		1, // set_blur_region or org_kde_kwin_blur.set_region
+		nullptr,
+		wayland->proxyGetVersion(_effect),
+		0,
+		waylandRegion);
+	if (_kind == WaylandBlurKind::Kde) {
+		wayland->proxyMarshalFlags(
+			_effect,
+			0, // org_kde_kwin_blur.commit
+			nullptr,
+			wayland->proxyGetVersion(_effect),
+			0);
+	}
+	if (waylandRegion) {
+		DestroyWaylandProxy(*wayland, waylandRegion);
+	}
+	return true;
+}
+
+[[nodiscard]] bool WaylandBlurBehindSupported() {
+	const auto manager = ResolveWaylandBlurManager();
+	return manager && manager->supported();
+}
+
+void SetWaylandBlurBehind(
+		not_null<QWidget*> widget,
+		bool enabled,
+		const QRegion &region) {
+	const auto window = widget->windowHandle();
+	if (!window) {
+		return;
+	}
+	const auto existing = static_cast<WaylandBlurBehind*>(
+		window->findChild<QObject*>(
+			kWaylandBlurObjectName,
+			Qt::FindDirectChildrenOnly));
+	if (!enabled) {
+		if (existing) {
+			delete existing;
+			widget->window()->update(0, 0, 1, 1);
+		}
+		return;
+	}
+	const auto blur = existing ? existing : new WaylandBlurBehind(window);
+	if (!blur->apply(region)) {
+		delete blur;
+		return;
+	}
+	widget->window()->update(0, 0, 1, 1);
+}
 #endif // Qt >= 6.9.0
 
 #ifndef DESKTOP_APP_DISABLE_PRIVATE_QT_API
@@ -630,6 +1109,41 @@ bool TranslucentWindowsSupported() {
 	}
 
 	return false;
+}
+
+bool WindowBlurBehindSupported() {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0) && defined QT_FEATURE_wayland && QT_CONFIG(wayland)
+	if (::Platform::IsWayland()) {
+		return WaylandBlurBehindSupported();
+	}
+#endif // Qt >= 6.9.0 && wayland
+
+	if (::Platform::IsX11()) {
+		const base::Platform::XCB::Connection connection;
+		if (!connection || xcb_connection_has_error(connection)) {
+			return false;
+		}
+		return base::Platform::XCB::IsSupportedByWM(
+			connection,
+			kXCBBlurBehindAtomName);
+	}
+	return false;
+}
+
+void SetWindowBlurBehind(
+		not_null<QWidget*> widget,
+		bool enabled,
+		const QRegion &region) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0) && defined QT_FEATURE_wayland && QT_CONFIG(wayland)
+	if (::Platform::IsWayland()) {
+		SetWaylandBlurBehind(widget, enabled, region);
+		return;
+	}
+#endif // Qt >= 6.9.0 && wayland
+
+	if (::Platform::IsX11()) {
+		SetXCBBlurBehind(widget, enabled, region);
+	}
 }
 
 void IgnoreAllActivation(not_null<QWidget*> widget) {

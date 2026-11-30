@@ -175,8 +175,11 @@ void SideBarButton::paintEvent(QPaintEvent *e) {
 	auto hq = PainterHighQualityEnabler(p);
 	const auto clip = e->rect();
 
+	// WHY: a translucent fill must replace the pixels on repaint, not stack.
 	const auto &bg = _st.textBg;
+	p.setCompositionMode(QPainter::CompositionMode_Source);
 	p.fillRect(clip, bg);
+	p.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
 	RippleButton::paintRipple(p, 0, 0);
 

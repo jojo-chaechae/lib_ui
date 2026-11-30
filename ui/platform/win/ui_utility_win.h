@@ -53,6 +53,16 @@ inline constexpr bool UseMainQueueGeneric() {
 	return true;
 }
 
+inline bool WindowBlurBehindSupported() {
+	return false;
+}
+
+inline void SetWindowBlurBehind(
+		not_null<QWidget*> widget,
+		bool enabled,
+		const QRegion &region) {
+}
+
 inline bool WindowMarginsSupported() {
 	return false;
 }
